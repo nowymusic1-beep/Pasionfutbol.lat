@@ -412,6 +412,13 @@ body>footer p{color:#edf4ff}
 #order .order-footer{border:0;padding-bottom:.4rem}
 .cart-delivery,.order-totals,.shipping-review{background:var(--photo);border-radius:.7rem;padding:.65rem .75rem;margin-top:.5rem}
 .cart-delivery,.shipping-review{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:.55rem;align-items:center}
+.cart-destination{border:0;margin:0 0 .6rem;padding:0;display:grid;grid-template-columns:1fr 1fr;gap:.5rem}
+.cart-destination label{display:block}
+.cart-destination select{width:100%;min-height:2.75rem;font:inherit;padding:.5rem}
+.cart-destination p{grid-column:1/-1;margin:0}
+.cart-destination.needs-destination select:invalid{outline:2px solid #c0392b}
+.shipping-destination{display:flex;gap:.6rem;align-items:center;justify-content:space-between;margin:0 0 .75rem}
+.shipping-destination button{background:none;border:0;padding:0;color:inherit;text-decoration:underline;font:inherit;cursor:pointer}
 #cart-delivery-price{background:#d6f1dd;color:#075b24;border-radius:.55rem;padding:.4rem;text-align:right;font-size:var(--summary-size)}
 #order .shipping-note,#order .total{font-size:var(--summary-size);color:var(--ink)}
 #order .shipping-note{margin:.3rem 0;line-height:1.35}
@@ -677,6 +684,11 @@ article:hover,button:focus-visible,.catalog-search input:focus{border-color:#6cc
   </ol>
   <div id="order-lines"></div>
   <div class="order-footer">
+    <fieldset class="cart-destination" aria-label="Destino del envío">
+      <label><span class="visually-hidden">Región</span><select id="cart-region"><option value="">Región *</option></select></label>
+      <label><span class="visually-hidden">Comuna</span><select id="cart-commune" disabled><option value="">Comuna *</option></select></label>
+      <p id="cart-destination-note" class="shipping-note" role="status">Elige tu región y comuna para calcular el envío.</p>
+    </fieldset>
     <div class="cart-delivery">
       <img class="provider-logo" src="/blue-express.svg" alt="">
       <div><strong>Envío vía Blue Express</strong><p class="shipping-note">Santiago: 1 a 2 días hábiles · Regiones: 1 a 7 días hábiles</p></div>
@@ -724,14 +736,15 @@ article:hover,button:focus-visible,.catalog-search input:focus{border-color:#6cc
           <div class="checkout-card" id="shipping-items" aria-label="Productos del pedido"></div>
           <section class="checkout-card" aria-labelledby="shipping-data-title">
             <h3 class="checkout-section-title" id="shipping-data-title"><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-truck"/></svg>Datos de envío</h3>
+            <p class="shipping-destination checkout-wide"><span>Envío a: <strong id="shipping-destination"></strong></span><button type="button" id="change-destination">Cambiar</button></p>
             <fieldset class="checkout-fields" aria-label="Contacto y dirección">
               <label class=checkout-wide><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-user"/></svg><span class="visually-hidden">Nombre completo</span><input name="name" autocomplete="shipping name" placeholder="Nombre completo *" required></label>
               <label class=checkout-wide><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-email"/></svg><span class="visually-hidden">Correo electrónico</span><input name="email" type="email" autocomplete="shipping email" placeholder="Correo electrónico *" required></label>
               <label class=checkout-wide><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-phone"/></svg><span class="visually-hidden">Teléfono de contacto</span><input name="phone" type="tel" autocomplete="shipping tel" placeholder="Teléfono de contacto *" required></label>
               <label class=checkout-wide><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-pin"/></svg><span class="visually-hidden">Dirección y número</span><input name="address" autocomplete="shipping address-line1" placeholder="Dirección y número *" required></label>
               <label class=checkout-wide><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-pin"/></svg><span class="visually-hidden">Depto. o referencia</span><input name="address-extra" autocomplete="shipping address-line2" placeholder="Depto. o referencia (opcional)"></label>
-              <label><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-pin"/></svg><span class="visually-hidden">Comuna</span><select name="commune" required disabled><option value="">Comuna *</option></select></label>
-              <label><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-pin"/></svg><span class="visually-hidden">Región</span><select name="region" required><option value="">Región *</option></select></label>
+              <label hidden><span class="visually-hidden">Comuna</span><select name="commune" required disabled><option value="">Comuna *</option></select></label>
+              <label hidden><span class="visually-hidden">Región</span><select name="region" required><option value="">Región *</option></select></label>
             </fieldset>
           </section>
           <p id="checkout-quote-help" hidden>Para este destino o tamaño de pedido, <a class="delivery-link" href="https://wa.me/56934974132">cotiza el envío por WhatsApp</a>.</p>
@@ -972,6 +985,23 @@ function renderOrder() {
   byId("cart-delivery-price").textContent = delivery;
   byId("order-total").textContent = money.format(amount + (quote?.price ?? 0)) + " CLP";
   byId("pay").hidden = selection.length === 0;
+  syncCartDestination();
+}
+
+function syncCartDestination() {
+  const cartRegion = byId("cart-region"), cartCommune = byId("cart-commune");
+  if (cartRegion.options.length === 1) {
+    for (const option of regionSelect.options) if (option.value) cartRegion.add(new Option(option.text, option.value));
+  }
+  cartRegion.value = regionSelect.value;
+  cartCommune.replaceChildren(...Array.from(communeSelect.options, option => new Option(option.text, option.value)));
+  cartCommune.value = communeSelect.value;
+  cartCommune.disabled = communeSelect.disabled;
+  const hasDestination = Boolean(regionSelect.value && communeSelect.value);
+  const note = byId("cart-destination-note");
+  if (!hasDestination) note.textContent = "Elige tu región y comuna para calcular el envío.";
+  else if (!selectedShippingQuote()) note.innerHTML = 'Para este destino o tamaño de pedido, <a class="delivery-link" href="https://wa.me/56934974132">cotiza el envío por WhatsApp</a>.';
+  else note.textContent = "Envío calculado. Tus datos personales los pedimos en el siguiente paso.";
 }
 
 function showOrder() {
@@ -1067,6 +1097,7 @@ function updateShippingTotal() {
   note.hidden = hasDestination;
   byId("delivery-price").textContent = byId("checkout-delivery").textContent;
   byId("checkout-delivery-preview").textContent = byId("shipping-total").textContent;
+  byId("shipping-destination").textContent = hasDestination ? `${communeSelect.selectedOptions[0].text}, ${regionSelect.selectedOptions[0].text}` : "";
   shippingForm.querySelector('[type="submit"]').disabled = !quote || shippingForm.dataset.submitting === "true";
 }
 
@@ -1120,7 +1151,32 @@ byId("checkout-edit").addEventListener("click", () => {
   shippingForm.elements.name.focus();
 });
 
+byId("cart-region").addEventListener("change", event => {
+  regionSelect.value = event.target.value;
+  syncCommunes();
+  renderOrder();
+});
+byId("cart-commune").addEventListener("change", event => {
+  communeSelect.value = event.target.value;
+  updateShippingTotal();
+  renderOrder();
+});
+byId("change-destination").addEventListener("click", () => {
+  shipping.close();
+  showOrder();
+  byId("cart-region").focus();
+});
+
 byId("pay").addEventListener("click", () => {
+  syncCommunes();
+  const destination = order.querySelector(".cart-destination");
+  if (!selectedShippingQuote()) {
+    destination.classList.add("needs-destination");
+    renderOrder();
+    (regionSelect.value ? byId("cart-commune") : byId("cart-region")).focus();
+    return;
+  }
+  destination.classList.remove("needs-destination");
   order.close();
   byId("shipping-form").hidden = false;
   byId("receipt").hidden = true;
