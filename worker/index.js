@@ -164,35 +164,41 @@ async function webpayRequest(env, path = "", method = "GET", body) {
   if (!response.ok) throw new Error("Webpay no disponible");
   return response.json();
 }
-async function createWebpay(request, env, url) {
-  if (request.method !== "POST") return json({error:"Método no permitido."},405);
-  if (request.headers.get("Origin") !== url.origin) return json({error:"Origen inválido."},403);
-  if (!env.TBK_API_KEY_ID || !env.TBK_API_KEY_SECRET) return json({error:"Webpay no está configurado."},503);
+async function prepareOrder(request, env) {
   const raw = await request.text();
-  if (raw.length > 16000) return json({error:"Pedido demasiado grande."},413);
+  if (raw.length > 16000) return {error:json({error:"Pedido demasiado grande."},413)};
   let body;
-  try { body = JSON.parse(raw); } catch { return json({error:"Pedido inválido."},400); }
-  if (!Array.isArray(body.items) || !body.items.length || body.items.length > 100) return json({error:"Revisa tu carrito."},400);
+  try { body = JSON.parse(raw); } catch { return {error:json({error:"Pedido inválido."},400)}; }
+  if (!Array.isArray(body.items) || !body.items.length || body.items.length > 100) return {error:json({error:"Revisa tu carrito."},400)};
   const available = (await catalog(env)).filter(productWithPhoto);
   const items = [];
   for (const line of body.items) {
     const product = available.find(item => item.id === line.id);
-    if (!product || !product.sizes.includes(line.size) || !Number.isInteger(line.quantity) || line.quantity < 1 || line.quantity > 99) return json({error:"Revisa las tallas y cantidades de tu carrito."},400);
+    if (!product || !product.sizes.includes(line.size) || !Number.isInteger(line.quantity) || line.quantity < 1 || line.quantity > 99) return {error:json({error:"Revisa las tallas y cantidades de tu carrito."},400)};
     items.push({id:product.id,name:product.name,size:line.size,quantity:line.quantity,price:product.price,categories:product.categories});
   }
   const shipping = body.shipping;
   const required = ["name","email","phone","address","commune","region"];
-  if (!shipping || required.some(key => typeof shipping[key] !== "string" || !shipping[key].trim() || shipping[key].length > 250)) return json({error:"Completa los datos de envío."},400);
+  if (!shipping || required.some(key => typeof shipping[key] !== "string" || !shipping[key].trim() || shipping[key].length > 250)) return {error:json({error:"Completa los datos de envío."},400)};
   const cleanShipping = Object.fromEntries(required.map(key => [key,shipping[key].trim()]));
   const quote = shippingQuote(items, cleanShipping.region, cleanShipping.commune);
-  if (!quote) return json({error:"Este envío requiere cotización por WhatsApp."},400);
+  if (!quote) return {error:json({error:"Este envío requiere cotización por WhatsApp."},400)};
   const reference = typeof shipping["address-extra"] === "string" ? shipping["address-extra"].trim().slice(0,250) : "";
   Object.assign(cleanShipping, quote, {reference});
   const pricing = orderPricing(items);
   const {subtotal, discount} = pricing;
   const amount = pricing.amount + quote.price;
-  if (body.quotedTotal !== amount) return json({error:"El total cambió. Recarga el catálogo antes de volver a pagar."},409);
-  if (!Number.isSafeInteger(amount) || amount < 1 || amount > 99999999) return json({error:"Total inválido."},400);
+  if (body.quotedTotal !== amount) return {error:json({error:"El total cambió. Recarga el catálogo antes de volver a pagar."},409)};
+  if (!Number.isSafeInteger(amount) || amount < 1 || amount > 99999999) return {error:json({error:"Total inválido."},400)};
+  return {items, subtotal, discount, amount, shipping:cleanShipping};
+}
+async function createWebpay(request, env, url) {
+  if (request.method !== "POST") return json({error:"Método no permitido."},405);
+  if (request.headers.get("Origin") !== url.origin) return json({error:"Origen inválido."},403);
+  if (!env.TBK_API_KEY_ID || !env.TBK_API_KEY_SECRET) return json({error:"Webpay no está configurado."},503);
+  const order = await prepareOrder(request, env);
+  if (order.error) return order.error;
+  const {items, subtotal, discount, amount, shipping:cleanShipping} = order;
   const buy_order = "PF" + crypto.randomUUID().replaceAll("-", "").slice(0,24);
   const session_id = crypto.randomUUID();
   const result = await webpayRequest(env,"","POST",{buy_order,session_id,amount,return_url:url.origin + "/webpay/return"});
@@ -202,8 +208,92 @@ async function createWebpay(request, env, url) {
   await env.BUCKET.put("webpay-orders/" + await hash(result.token),JSON.stringify(record),{httpMetadata:{contentType:"application/json"}});
   return json({url:result.url,token:result.token});
 }
-function paymentPage(title, message, status = 200, giftId = "") {
-  return html(`<!doctype html><html lang="es-CL"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} · Pasión Fútbol</title><style>body{font-family:Helvetica,Arial,sans-serif;background:#090e18;color:#f5f8ff;margin:0;padding:48px 24px}main{max-width:600px;margin:auto}h1{color:#f5f8ff}a{display:inline-block;padding:14px 20px;background:#ffcb32;color:#171100;text-decoration:none;font-weight:bold;margin-top:20px}p{line-height:1.6}</style><main><strong>Pasión Fútbol · Compra segura</strong><ol aria-label="Pasos de compra" style="display:flex;flex-wrap:wrap;gap:1.5rem;padding-left:1.3rem"><li>Carrito</li><li>Datos de envío</li><li aria-current="step" style="color:#ffcb32;font-weight:bold">Pago</li></ol><p>WEBPAY · MODO DE PRUEBAS</p><h1>${title}</h1><p>${message}</p>${giftId ? `<p><a href="/regalo/${giftId}" download>Descargar mi ebook de fútbol</a></p>` : ""}<a href="/">Volver a la tienda</a></main></html>`,status);
+// Flow (https://www.flow.cl): requiere FLOW_API_KEY y FLOW_SECRET_KEY; FLOW_ENV="production" para cobros reales (por defecto sandbox).
+const flowBase = env => env.FLOW_ENV === "production" ? "https://www.flow.cl/api" : "https://sandbox.flow.cl/api";
+async function flowSign(env, params) {
+  const data = Object.keys(params).sort().map(key => key + params[key]).join("");
+  const key = await crypto.subtle.importKey("raw", encoder.encode(env.FLOW_SECRET_KEY), {name:"HMAC", hash:"SHA-256"}, false, ["sign"]);
+  return hex(await crypto.subtle.sign("HMAC", key, encoder.encode(data)));
+}
+async function flowRequest(env, path, params, method = "GET") {
+  const signed = {...params, apiKey:env.FLOW_API_KEY};
+  signed.s = await flowSign(env, signed);
+  const query = new URLSearchParams(signed).toString();
+  const response = await fetch(flowBase(env) + path + (method === "GET" ? "?" + query : ""), {
+    method, ...(method === "POST" ? {headers:{"Content-Type":"application/x-www-form-urlencoded"}, body:query} : {}),
+    signal:AbortSignal.timeout(20000)
+  });
+  if (!response.ok) throw new Error("Flow no disponible");
+  return response.json();
+}
+async function createFlow(request, env, url) {
+  if (request.method !== "POST") return json({error:"Método no permitido."},405);
+  if (request.headers.get("Origin") !== url.origin) return json({error:"Origen inválido."},403);
+  if (!env.FLOW_API_KEY || !env.FLOW_SECRET_KEY) return json({error:"Flow no está configurado."},503);
+  const order = await prepareOrder(request, env);
+  if (order.error) return order.error;
+  const {items, subtotal, discount, amount, shipping} = order;
+  const commerceOrder = "PF" + crypto.randomUUID().replaceAll("-", "").slice(0,24);
+  const result = await flowRequest(env, "/payment/create", {
+    commerceOrder, subject:"Pedido Pasión Fútbol " + commerceOrder, currency:"CLP", amount:String(amount), email:shipping.email,
+    urlConfirmation:url.origin + "/flow/confirm", urlReturn:url.origin + "/flow/return"
+  }, "POST");
+  const destination = new URL(result.url);
+  if (destination.protocol !== "https:" || !["www.flow.cl","sandbox.flow.cl"].includes(destination.hostname) || typeof result.token !== "string" || !/^[a-zA-Z0-9_-]{10,256}$/.test(result.token)) throw new Error("Respuesta Flow inválida");
+  const record = {buy_order:commerceOrder,amount,subtotal,discount,items,shipping,status:"pending",provider:"flow",createdAt:Date.now()};
+  await env.BUCKET.put("flow-orders/" + await hash(result.token),JSON.stringify(record),{httpMetadata:{contentType:"application/json"}});
+  return json({url:destination.origin + destination.pathname + "?token=" + encodeURIComponent(result.token)});
+}
+// Consulta el estado en Flow y lo registra; sirve para la confirmación servidor-a-servidor y para el retorno del cliente.
+async function settleFlow(env, token) {
+  const key = "flow-orders/" + await hash(token);
+  const stored = await env.BUCKET.get(key);
+  if (!stored) return {code:404};
+  const record = await stored.json();
+  if (record.status === "paid") return {record, approved:true};
+  const result = await flowRequest(env, "/payment/getStatus", {token});
+  if (result.status === 1) return {record, pending:true};
+  const approved = result.status === 2 && Number(result.amount) === record.amount && result.commerceOrder === record.buy_order;
+  record.status = approved ? "paid" : "not_approved";
+  record.checkedAt = Date.now();
+  await env.BUCKET.put(key,JSON.stringify(record),{httpMetadata:{contentType:"application/json"}});
+  return {record, approved};
+}
+async function flowToken(request, url) {
+  const params = request.method === "POST" ? new URLSearchParams(await request.text()) : url.searchParams;
+  const token = params.get("token");
+  return token && /^[a-zA-Z0-9_-]{10,256}$/.test(token) ? token : null;
+}
+async function confirmFlow(request, env, url) {
+  if (request.method !== "POST") return json({error:"Método no permitido."},405);
+  const token = await flowToken(request, url);
+  if (!token || !env.FLOW_API_KEY || !env.FLOW_SECRET_KEY) return new Response("Solicitud inválida",{status:400});
+  try {
+    const outcome = await settleFlow(env, token);
+    if (outcome.code) return new Response("No encontrado",{status:404});
+  } catch (error) {
+    console.error(error);
+    return new Response("Reintentar",{status:503});
+  }
+  return new Response("OK",{status:200});
+}
+async function returnFlow(request, env, url) {
+  const token = await flowToken(request, url);
+  if (!token) return paymentPage("Pago cancelado o expirado","El pago no se completó. Tu carrito sigue disponible para volver a intentarlo.",200,"","FLOW");
+  let outcome;
+  try { outcome = await settleFlow(env, token); }
+  catch (error) {
+    console.error(error);
+    return paymentPage("No pudimos verificar el pago","Recarga esta página para consultar el resultado antes de volver a pagar. Tu pedido no se marcará como pagado hasta recibir la confirmación de Flow.",503,"","FLOW");
+  }
+  if (outcome.code) return paymentPage("Pago no encontrado","No se pudo verificar este pago.",404,"","FLOW");
+  if (outcome.pending) return paymentPage("Pago pendiente","Flow aún no confirma tu pago. Recarga esta página en unos minutos; tu pedido no se marcará como pagado hasta recibir la confirmación.",200,"","FLOW");
+  return outcome.approved
+    ? paymentPage("Pago aprobado",`Pedido ${outcome.record.buy_order}. Total: $${outcome.record.amount.toLocaleString("es-CL")}. Pagado con Flow. ¡Gracias por tu compra!`,200,"","FLOW")
+    : paymentPage("Pago no aprobado","Flow no confirmó el pago. Tu carrito sigue disponible para volver a intentarlo.",200,"","FLOW");
+}
+function paymentPage(title, message, status = 200, giftId = "", provider = "WEBPAY · MODO DE PRUEBAS") {
+  return html(`<!doctype html><html lang="es-CL"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} · Pasión Fútbol</title><style>body{font-family:Helvetica,Arial,sans-serif;background:#090e18;color:#f5f8ff;margin:0;padding:48px 24px}main{max-width:600px;margin:auto}h1{color:#f5f8ff}a{display:inline-block;padding:14px 20px;background:#ffcb32;color:#171100;text-decoration:none;font-weight:bold;margin-top:20px}p{line-height:1.6}</style><main><strong>Pasión Fútbol · Compra segura</strong><ol aria-label="Pasos de compra" style="display:flex;flex-wrap:wrap;gap:1.5rem;padding-left:1.3rem"><li>Carrito</li><li>Datos de envío</li><li aria-current="step" style="color:#ffcb32;font-weight:bold">Pago</li></ol><p>${provider === "FLOW" ? "PAGO CON FLOW" : provider}</p><h1>${title}</h1><p>${message}</p>${giftId ? `<p><a href="/regalo/${giftId}" download>Descargar mi ebook de fútbol</a></p>` : ""}<a href="/">Volver a la tienda</a></main></html>`,status);
 }
 async function returnWebpay(request, env, url) {
   const params = request.method === "POST" ? new URLSearchParams(await request.text()) : url.searchParams;
@@ -247,19 +337,20 @@ async function downloadGift(request, env, pathname) {
 
 async function orderDispatchPage(env, url) {
   const page = await env.BUCKET.list({prefix:"webpay-orders/", limit:30, cursor:url.searchParams.get("cursor") || undefined});
-  const records = await Promise.all(page.objects.map(async ({key}) => {
+  const flowPage = url.searchParams.get("cursor") ? {objects:[]} : await env.BUCKET.list({prefix:"flow-orders/", limit:30});
+  const records = await Promise.all([...page.objects, ...flowPage.objects].map(async ({key}) => {
     const object = await env.BUCKET.get(key);
     return object?.json();
   }));
   const escape = value => String(value ?? "").replace(/[&<>"']/g, char => ({
     "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"
   })[char]);
-  const paid = records.filter(record => record?.status === "paid_test").sort((a,b) => b.createdAt-a.createdAt);
+  const paid = records.filter(record => record?.status === "paid_test" || record?.status === "paid").sort((a,b) => b.createdAt-a.createdAt);
   const cards = paid.map(record => {
     const data = record.shipping;
     const contents = record.items.map(item => `${item.quantity} × ${escape(item.name)} (talla ${escape(item.size)})`).join("<br>");
     return `<article><h2>${escape(record.buy_order)}</h2>
-      <p><strong>Pago de prueba aprobado</strong> · ${new Date(record.createdAt).toLocaleDateString("es-CL",{timeZone:"America/Santiago"})}</p>
+      <p><strong>${record.provider === "flow" ? "Pago Flow aprobado" : "Pago de prueba aprobado"}</strong> · ${new Date(record.createdAt).toLocaleDateString("es-CL",{timeZone:"America/Santiago"})}</p>
       <p>${contents}</p>
       <p>${escape(data.name)} · ${escape(data.phone)} · ${escape(data.email)}<br>${escape(data.address)}${data.reference ? ", "+escape(data.reference) : ""}<br>${escape(data.commune)}, ${escape(data.region)}</p>
       <p>${data.carrier ? `${escape(data.carrier)} a domicilio · Talla ${escape(data.size)} · Envío: $${escape(data.price?.toLocaleString("es-CL"))}` : "Pedido anterior sin tarifa de envío registrada"}</p></article>`;
@@ -276,6 +367,9 @@ export default {
     try {
       if (pathname.startsWith("/regalo/")) return await downloadGift(request,env,pathname);
       if (pathname === "/api/webpay/create") return await createWebpay(request,env,url);
+      if (pathname === "/api/flow/create") return await createFlow(request,env,url);
+      if (pathname === "/flow/confirm") return await confirmFlow(request,env,url);
+      if (pathname === "/flow/return") return await returnFlow(request,env,url);
       if (pathname === "/webpay/return") return await returnWebpay(request,env,url);
       if (pathname === "/") {
         let products;

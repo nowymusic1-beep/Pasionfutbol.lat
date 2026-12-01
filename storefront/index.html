@@ -765,6 +765,10 @@ article:hover,button:focus-visible,.catalog-search input:focus{border-color:#6cc
               <div><strong>Webpay Plus</strong><span>Tarjetas de crédito y débito · Transbank</span></div>
               <div class="payment-logos" aria-hidden="true"><img class="provider-logo" src="/webpay.svg" alt=""><img class="provider-logo" src="/transbank.svg" alt=""></div>
             </div>
+            <div class="checkout-method checkout-payment-choice">
+              <span class="checkout-payment-mark" aria-hidden="true"></span>
+              <div><strong>Flow</strong><span>Tarjetas, transferencia, billeteras y más medios de pago</span></div>
+            </div>
           </section>
         </div>
       </div>
@@ -780,8 +784,9 @@ article:hover,button:focus-visible,.catalog-search input:focus{border-color:#6cc
         <div class="checkout-club"><img src="/pelota-corona.png" width="64" height="64" alt=""><strong>Vive la pasión del fútbol</strong></div>
       </aside>
       <div class="checkout-actions" id="checkout-actions" hidden>
-        <button class="button" type="submit" disabled><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-lock"/></svg><span id="checkout-submit-label">Confirmar pedido</span><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-next"/></svg></button>
-        <p class="checkout-secure"><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-lock"/></svg>Pago procesado en Webpay</p>
+        <button class="button" type="submit" data-provider="webpay" disabled><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-lock"/></svg><span id="checkout-submit-label">Confirmar pedido</span><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-next"/></svg></button>
+        <button class="button flow-pay" type="submit" id="pay-flow" data-provider="flow" disabled><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-card"/></svg><span id="flow-submit-label">Pagar con Flow</span><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-next"/></svg></button>
+        <p class="checkout-secure"><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-lock"/></svg>Pago procesado en Webpay o Flow</p>
         <button class="button-outline" type="button" id="checkout-edit"><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-pencil"/></svg>Editar tus datos</button>
       </div>
       <p class="checkout-test checkout-wide">Webpay en modo de pruebas. Usa datos ficticios. No se realizará un cobro real.</p>
@@ -1067,7 +1072,7 @@ function updateShippingTotal() {
   note.hidden = hasDestination;
   byId("delivery-price").textContent = byId("checkout-delivery").textContent;
   byId("checkout-delivery-preview").textContent = byId("shipping-total").textContent;
-  shippingForm.querySelector('[type="submit"]').disabled = !quote || shippingForm.dataset.submitting === "true";
+  for (const submit of shippingForm.querySelectorAll('[type="submit"]')) submit.disabled = !quote || shippingForm.dataset.submitting === "true";
 }
 
 let loadedRegion;
@@ -1143,22 +1148,28 @@ byId("shipping-form").addEventListener("submit", async event => {
     return;
   }
   const form = event.currentTarget;
-  const button = form.querySelector('[type="submit"]');
+  const provider = event.submitter?.dataset.provider === "flow" ? "flow" : "webpay";
+  const button = event.submitter || form.querySelector('[type="submit"]');
   const quote = selectedShippingQuote();
   if (button.disabled || !quote) return;
   form.dataset.submitting = "true";
-  button.disabled = true;
-  byId("checkout-submit-label").textContent = "Conectando con Webpay…";
+  for (const submit of form.querySelectorAll('[type="submit"]')) submit.disabled = true;
+  byId(provider === "flow" ? "flow-submit-label" : "checkout-submit-label").textContent = provider === "flow" ? "Conectando con Flow…" : "Conectando con Webpay…";
   const receipt = byId("receipt");
   receipt.hidden = true;
   try {
-    const response = await fetch("/api/webpay/create", {
+    const response = await fetch(provider === "flow" ? "/api/flow/create" : "/api/webpay/create", {
       method:"POST", headers:{"Content-Type":"application/json"},
       body:JSON.stringify({items:selection,shipping:Object.fromEntries(new FormData(form)),quotedTotal:selectionPricing().amount + quote.price})
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "No pudimos iniciar el pago. Intenta nuevamente.");
     const destination = new URL(result.url);
+    if (provider === "flow") {
+      if (destination.protocol !== "https:" || !["www.flow.cl", "sandbox.flow.cl"].includes(destination.hostname)) throw new Error("No pudimos validar el destino de pago.");
+      location.assign(destination.href);
+      return;
+    }
     if (destination.protocol !== "https:" || destination.hostname !== "webpay3gint.transbank.cl") throw new Error("No pudimos validar el destino de pago.");
     const redirect = document.createElement("form");
     redirect.method = "POST";
@@ -1171,12 +1182,13 @@ byId("shipping-form").addEventListener("submit", async event => {
     document.body.append(redirect);
     redirect.submit();
   } catch (error) {
-    receipt.textContent = error.message || "No pudimos conectar con Webpay. Intenta nuevamente.";
+    receipt.textContent = error.message || "No pudimos conectar con el medio de pago. Intenta nuevamente.";
     receipt.hidden = false;
     receipt.focus();
     delete form.dataset.submitting;
     updateShippingTotal();
     byId("checkout-submit-label").textContent = "Confirmar pedido";
+    byId("flow-submit-label").textContent = "Pagar con Flow";
   }
 });
 
