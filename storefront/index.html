@@ -637,8 +637,8 @@ article:hover,button:focus-visible,.catalog-search input:focus{border-color:#6cc
 
     <section id="privacidad" aria-labelledby="privacidad-title">
       <h2 id="privacidad-title">Política de privacidad</h2>
-      <p>El navegador guarda la selección del carrito para que puedas retomarla. Al iniciar una transacción de prueba, el sitio registra los datos de contacto y envío ingresados junto con el pedido para procesar la prueba.</p>
-      <p>Los datos de tarjeta se ingresan directamente en Webpay de Transbank. Usa datos ficticios en el formulario de envío.</p>
+      <p>El navegador guarda la selección del carrito para que puedas retomarla. Al iniciar el pago, el sitio registra los datos de contacto y envío ingresados junto con el pedido para procesarlo.</p>
+      <p>El pago se realiza directamente en Flow. Los datos de tu tarjeta o cuenta no pasan por este sitio.</p>
     </section>
 
     <section id="contacto" aria-labelledby="contacto-title">
@@ -762,15 +762,14 @@ article:hover,button:focus-visible,.catalog-search input:focus{border-color:#6cc
             <h3 class="checkout-section-title" id="checkout-method-title"><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-card"/></svg>Método de pago</h3>
             <div class="checkout-method checkout-payment-choice">
               <span class="checkout-payment-mark" aria-hidden="true"></span>
-              <div><strong>Webpay Plus</strong><span>Tarjetas de crédito y débito · Transbank</span></div>
-              <div class="payment-logos" aria-hidden="true"><img class="provider-logo" src="/webpay.svg" alt=""><img class="provider-logo" src="/transbank.svg" alt=""></div>
+              <div><strong>Flow</strong><span>Tarjetas y otros medios de pago disponibles en Flow</span></div>
             </div>
           </section>
         </div>
       </div>
       <aside class="checkout-assurance" aria-label="Información de la compra">
         <div class="checkout-card checkout-protection">
-          <div class="checkout-method"><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-lock"/></svg><div><strong>Tu compra está protegida</strong><span>Transbank procesa el pago y protege los datos de tu tarjeta.</span></div></div>
+          <div class="checkout-method"><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-lock"/></svg><div><strong>Tu compra está protegida</strong><span>Flow procesa el pago y protege tus datos de pago.</span></div></div>
         </div>
         <div class="checkout-card">
           <div class="checkout-method"><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-truck"/></svg><div><strong>Envíos a todo Chile</strong><span>Blue Express · Santiago: 1 a 2 días hábiles. Regiones: 1 a 7 días hábiles.</span></div></div>
@@ -781,10 +780,9 @@ article:hover,button:focus-visible,.catalog-search input:focus{border-color:#6cc
       </aside>
       <div class="checkout-actions" id="checkout-actions" hidden>
         <button class="button" type="submit" disabled><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-lock"/></svg><span id="checkout-submit-label">Confirmar pedido</span><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-next"/></svg></button>
-        <p class="checkout-secure"><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-lock"/></svg>Pago procesado en Webpay</p>
+        <p class="checkout-secure"><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-lock"/></svg>Pago procesado en Flow</p>
         <button class="button-outline" type="button" id="checkout-edit"><svg class="checkout-icon" aria-hidden="true"><use href="#checkout-icon-pencil"/></svg>Editar tus datos</button>
       </div>
-      <p class="checkout-test checkout-wide">Webpay en modo de pruebas. Usa datos ficticios. No se realizará un cobro real.</p>
     </form>
     <p id="receipt" role="status" tabindex="-1" hidden></p>
   </div>
@@ -1148,30 +1146,21 @@ byId("shipping-form").addEventListener("submit", async event => {
   if (button.disabled || !quote) return;
   form.dataset.submitting = "true";
   button.disabled = true;
-  byId("checkout-submit-label").textContent = "Conectando con Webpay…";
+  byId("checkout-submit-label").textContent = "Conectando con Flow…";
   const receipt = byId("receipt");
   receipt.hidden = true;
   try {
-    const response = await fetch("/api/webpay/create", {
+    const response = await fetch("/api/flow/create", {
       method:"POST", headers:{"Content-Type":"application/json"},
       body:JSON.stringify({items:selection,shipping:Object.fromEntries(new FormData(form)),quotedTotal:selectionPricing().amount + quote.price})
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "No pudimos iniciar el pago. Intenta nuevamente.");
     const destination = new URL(result.url);
-    if (destination.protocol !== "https:" || destination.hostname !== "webpay3gint.transbank.cl") throw new Error("No pudimos validar el destino de pago.");
-    const redirect = document.createElement("form");
-    redirect.method = "POST";
-    redirect.action = destination.href;
-    const token = document.createElement("input");
-    token.type = "hidden";
-    token.name = "token_ws";
-    token.value = result.token;
-    redirect.append(token);
-    document.body.append(redirect);
-    redirect.submit();
+    if (destination.protocol !== "https:" || destination.hostname !== "www.flow.cl") throw new Error("No pudimos validar el destino de pago.");
+    window.location.assign(destination.href);
   } catch (error) {
-    receipt.textContent = error.message || "No pudimos conectar con Webpay. Intenta nuevamente.";
+    receipt.textContent = error.message || "No pudimos conectar con Flow. Intenta nuevamente.";
     receipt.hidden = false;
     receipt.focus();
     delete form.dataset.submitting;

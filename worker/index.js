@@ -155,19 +155,28 @@ async function saveProduct(request, env, id) {
   return json({id});
 }
 
-const webpayBase = "https://webpay3gint.transbank.cl/rswebpaytransaction/api/webpay/v1.2/transactions";
-async function webpayRequest(env, path = "", method = "GET", body) {
-  const response = await fetch(webpayBase + path, {
-    method, headers: {"Tbk-Api-Key-Id":env.TBK_API_KEY_ID, "Tbk-Api-Key-Secret":env.TBK_API_KEY_SECRET, "Content-Type":"application/json"},
-    ...(body ? {body:JSON.stringify(body)} : {}), signal:AbortSignal.timeout(20000)
+const flowBase = "https://www.flow.cl/api";
+async function flowSign(env, params) {
+  const data = Object.keys(params).sort().map(key => key + params[key]).join("");
+  const key = await crypto.subtle.importKey("raw",encoder.encode(env.FLOW_SECRET_KEY),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+  const signature = await crypto.subtle.sign("HMAC",key,encoder.encode(data));
+  return [...new Uint8Array(signature)].map(byte => byte.toString(16).padStart(2,"0")).join("");
+}
+async function flowRequest(env, path, method, params) {
+  const signed = {...params, apiKey:env.FLOW_API_KEY};
+  signed.s = await flowSign(env, signed);
+  const query = new URLSearchParams(signed).toString();
+  const response = await fetch(flowBase + path + (method === "GET" ? "?" + query : ""), {
+    method, signal:AbortSignal.timeout(20000),
+    ...(method === "POST" ? {headers:{"Content-Type":"application/x-www-form-urlencoded"}, body:query} : {})
   });
-  if (!response.ok) throw new Error("Webpay no disponible");
+  if (!response.ok) throw new Error("Flow no disponible");
   return response.json();
 }
-async function createWebpay(request, env, url) {
+async function createFlow(request, env, url) {
   if (request.method !== "POST") return json({error:"Método no permitido."},405);
   if (request.headers.get("Origin") !== url.origin) return json({error:"Origen inválido."},403);
-  if (!env.TBK_API_KEY_ID || !env.TBK_API_KEY_SECRET) return json({error:"Webpay no está configurado."},503);
+  if (!env.FLOW_API_KEY || !env.FLOW_SECRET_KEY) return json({error:"El pago con Flow no está configurado."},503);
   const raw = await request.text();
   if (raw.length > 16000) return json({error:"Pedido demasiado grande."},413);
   let body;
@@ -194,41 +203,54 @@ async function createWebpay(request, env, url) {
   if (body.quotedTotal !== amount) return json({error:"El total cambió. Recarga el catálogo antes de volver a pagar."},409);
   if (!Number.isSafeInteger(amount) || amount < 1 || amount > 99999999) return json({error:"Total inválido."},400);
   const buy_order = "PF" + crypto.randomUUID().replaceAll("-", "").slice(0,24);
-  const session_id = crypto.randomUUID();
-  const result = await webpayRequest(env,"","POST",{buy_order,session_id,amount,return_url:url.origin + "/webpay/return"});
+  const result = await flowRequest(env,"/payment/create","POST",{
+    commerceOrder:buy_order, subject:"Pedido Pasión Fútbol " + buy_order, currency:"CLP", amount:String(amount),
+    email:cleanShipping.email, urlConfirmation:url.origin + "/flow/confirm", urlReturn:url.origin + "/flow/return"
+  });
   const destination = new URL(result.url);
-  if (destination.protocol !== "https:" || destination.hostname !== "webpay3gint.transbank.cl" || typeof result.token !== "string") throw new Error("Respuesta Webpay inválida");
-  const record = {buy_order,session_id,amount,subtotal,discount,items,shipping:cleanShipping,status:"pending",createdAt:Date.now()};
+  if (destination.protocol !== "https:" || destination.hostname !== "www.flow.cl" || typeof result.token !== "string") throw new Error("Respuesta Flow inválida");
+  const record = {buy_order,amount,subtotal,discount,items,shipping:cleanShipping,status:"pending",createdAt:Date.now(),flowOrder:result.flowOrder};
   await env.BUCKET.put("webpay-orders/" + await hash(result.token),JSON.stringify(record),{httpMetadata:{contentType:"application/json"}});
-  return json({url:result.url,token:result.token});
+  return json({url:result.url + "?token=" + encodeURIComponent(result.token)});
 }
 function paymentPage(title, message, status = 200, giftId = "") {
   return html(`<!doctype html><html lang="es-CL"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} · Pasión Fútbol</title><style>body{font-family:Helvetica,Arial,sans-serif;background:#090e18;color:#f5f8ff;margin:0;padding:48px 24px}main{max-width:600px;margin:auto}h1{color:#f5f8ff}a{display:inline-block;padding:14px 20px;background:#ffcb32;color:#171100;text-decoration:none;font-weight:bold;margin-top:20px}p{line-height:1.6}</style><main><strong>Pasión Fútbol · Compra segura</strong><ol aria-label="Pasos de compra" style="display:flex;flex-wrap:wrap;gap:1.5rem;padding-left:1.3rem"><li>Carrito</li><li>Datos de envío</li><li aria-current="step" style="color:#ffcb32;font-weight:bold">Pago</li></ol><p>WEBPAY · MODO DE PRUEBAS</p><h1>${title}</h1><p>${message}</p>${giftId ? `<p><a href="/regalo/${giftId}" download>Descargar mi ebook de fútbol</a></p>` : ""}<a href="/">Volver a la tienda</a></main></html>`,status);
 }
-async function returnWebpay(request, env, url) {
+const isPaid = record => record?.status === "paid" || record?.status === "paid_test";
+async function verifyFlow(request, env, url) {
   const params = request.method === "POST" ? new URLSearchParams(await request.text()) : url.searchParams;
-  const token = params.get("token_ws");
-  if (!token) return paymentPage("Pago cancelado o expirado","El pago de prueba no se completó. Tu carrito sigue disponible para volver a intentarlo.");
-  if (!/^[a-zA-Z0-9_-]{10,256}$/.test(token)) return paymentPage("Pago no encontrado","No se pudo verificar este pago.",400);
+  const token = params.get("token");
+  if (!token) return {error:paymentPage("Pago cancelado o expirado","El pago no se completó. Tu carrito sigue disponible para volver a intentarlo.")};
+  if (!/^[a-zA-Z0-9_-]{10,256}$/.test(token)) return {error:paymentPage("Pago no encontrado","No se pudo verificar este pago.",400)};
   const giftId = await hash(token);
   const key = "webpay-orders/" + giftId;
   const stored = await env.BUCKET.get(key);
-  if (!stored) return paymentPage("Pago no encontrado","No se pudo verificar este pago.",404);
+  if (!stored) return {error:paymentPage("Pago no encontrado","No se pudo verificar este pago.",404)};
   const record = await stored.json();
-  const confirmation = () => paymentPage("Pago de prueba aprobado",`Pedido ${record.buy_order}. Total: $${record.amount.toLocaleString("es-CL")}. Esta operación corresponde al ambiente de pruebas y no realiza un cobro real.`,200,giftId);
-  if (record.status === "paid_test") return confirmation();
+  if (isPaid(record)) return {record,giftId,approved:true};
   let result;
   try {
-    result = await webpayRequest(env,"/" + encodeURIComponent(token));
-    if (result.status === "INITIALIZED" && Date.now() - record.createdAt < 24*60*60*1000) result = await webpayRequest(env,"/" + encodeURIComponent(token),"PUT");
+    result = await flowRequest(env,"/payment/getStatus","GET",{token});
   } catch {
-    return paymentPage("No pudimos verificar el pago","Recarga esta página para consultar el resultado antes de volver a pagar. Tu pedido no se marcará como pagado hasta recibir la confirmación de Transbank.",503);
+    return {error:paymentPage("No pudimos verificar el pago","Recarga esta página para consultar el resultado antes de volver a pagar. Tu pedido no se marcará como pagado hasta recibir la confirmación de Flow.",503)};
   }
-  const approved = result.status === "AUTHORIZED" && result.response_code === 0 && result.amount === record.amount && result.buy_order === record.buy_order && result.session_id === record.session_id;
-  record.status = approved ? "paid_test" : "not_approved";
+  const approved = result.status === 2 && Number(result.amount) === record.amount && result.commerceOrder === record.buy_order;
+  record.status = approved ? "paid" : "not_approved";
   record.checkedAt = Date.now();
   await env.BUCKET.put(key,JSON.stringify(record),{httpMetadata:{contentType:"application/json"}});
-  return approved ? confirmation() : paymentPage("Pago no aprobado","Transbank no confirmó el pago de prueba. Tu carrito sigue disponible para volver a intentarlo.");
+  return {record,giftId,approved};
+}
+async function confirmFlow(request, env, url) {
+  if (request.method !== "POST") return json({error:"Método no permitido."},405);
+  const {error} = await verifyFlow(request, env, url);
+  return new Response(null,{status:error ? error.status : 200});
+}
+async function returnFlow(request, env, url) {
+  const {error,record,giftId,approved} = await verifyFlow(request, env, url);
+  if (error) return error;
+  return approved
+    ? paymentPage("Pago aprobado",`Pedido ${record.buy_order}. Total: $${record.amount.toLocaleString("es-CL")}.`,200,giftId)
+    : paymentPage("Pago no aprobado","Flow no confirmó el pago. Tu carrito sigue disponible para volver a intentarlo.");
 }
 
 async function downloadGift(request, env, pathname) {
@@ -236,7 +258,7 @@ async function downloadGift(request, env, pathname) {
   const giftId = pathname.slice("/regalo/".length);
   if (!/^[a-f0-9]{64}$/.test(giftId)) return json({error:"Regalo no disponible."},404);
   const stored = await env.BUCKET.get("webpay-orders/" + giftId);
-  if (!stored || (await stored.json()).status !== "paid_test") return json({error:"Regalo no disponible."},404);
+  if (!stored || !isPaid(await stored.json())) return json({error:"Regalo no disponible."},404);
   return new Response(Uint8Array.from(atob(ebook), byte => byte.charCodeAt(0)), {headers:{
     "Content-Type":"application/pdf",
     "Content-Disposition":'attachment; filename="Pasion_Futbol_Noviembre_2026.pdf"',
@@ -254,18 +276,18 @@ async function orderDispatchPage(env, url) {
   const escape = value => String(value ?? "").replace(/[&<>"']/g, char => ({
     "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"
   })[char]);
-  const paid = records.filter(record => record?.status === "paid_test").sort((a,b) => b.createdAt-a.createdAt);
+  const paid = records.filter(record => isPaid(record)).sort((a,b) => b.createdAt-a.createdAt);
   const cards = paid.map(record => {
     const data = record.shipping;
     const contents = record.items.map(item => `${item.quantity} × ${escape(item.name)} (talla ${escape(item.size)})`).join("<br>");
     return `<article><h2>${escape(record.buy_order)}</h2>
-      <p><strong>Pago de prueba aprobado</strong> · ${new Date(record.createdAt).toLocaleDateString("es-CL",{timeZone:"America/Santiago"})}</p>
+      <p><strong>Pago aprobado</strong> · ${new Date(record.createdAt).toLocaleDateString("es-CL",{timeZone:"America/Santiago"})}</p>
       <p>${contents}</p>
       <p>${escape(data.name)} · ${escape(data.phone)} · ${escape(data.email)}<br>${escape(data.address)}${data.reference ? ", "+escape(data.reference) : ""}<br>${escape(data.commune)}, ${escape(data.region)}</p>
       <p>${data.carrier ? `${escape(data.carrier)} a domicilio · Talla ${escape(data.size)} · Envío: $${escape(data.price?.toLocaleString("es-CL"))}` : "Pedido anterior sin tarifa de envío registrada"}</p></article>`;
   }).join("");
   const next = page.truncated ? `<p><a href="?cursor=${encodeURIComponent(page.cursor)}">Siguiente página</a></p>` : "";
-  return html(`<!doctype html><html lang="es-CL"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pedidos · Pasión Fútbol</title><style>body{background:#100b1f;color:#f5f2fa;font:16px/1.5 system-ui;margin:auto;padding:24px;max-width:900px}a{color:#9af7ff}article{border:1px solid #4c4165;border-radius:12px;padding:12px 18px;margin:14px 0;overflow-wrap:anywhere}h2{font-size:1.2rem}</style><main><a href="/admin">Volver a productos</a><h1>Pedidos y envíos</h1><p>Los pedidos actuales corresponden a Webpay de prueba. Usa los datos solo para practicar la generación manual de etiquetas.</p>${cards || "<p>No hay pagos aprobados en esta página.</p>"}${next}</main></html>`);
+  return html(`<!doctype html><html lang="es-CL"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pedidos · Pasión Fútbol</title><style>body{background:#100b1f;color:#f5f2fa;font:16px/1.5 system-ui;margin:auto;padding:24px;max-width:900px}a{color:#9af7ff}article{border:1px solid #4c4165;border-radius:12px;padding:12px 18px;margin:14px 0;overflow-wrap:anywhere}h2{font-size:1.2rem}</style><main><a href="/admin">Volver a productos</a><h1>Pedidos y envíos</h1><p>Pedidos pagados con Flow. Usa estos datos para generar las etiquetas de envío.</p>${cards || "<p>No hay pagos aprobados en esta página.</p>"}${next}</main></html>`);
 }
 
 export default {
@@ -275,8 +297,9 @@ export default {
     const match = pathname.match(productRoute);
     try {
       if (pathname.startsWith("/regalo/")) return await downloadGift(request,env,pathname);
-      if (pathname === "/api/webpay/create") return await createWebpay(request,env,url);
-      if (pathname === "/webpay/return") return await returnWebpay(request,env,url);
+      if (pathname === "/api/flow/create") return await createFlow(request,env,url);
+      if (pathname === "/flow/confirm") return await confirmFlow(request,env,url);
+      if (pathname === "/flow/return") return await returnFlow(request,env,url);
       if (pathname === "/") {
         let products;
         try { products = await catalog(env); }
